@@ -1,61 +1,54 @@
-function normalizePath(path) {
-  if (typeof path !== 'string' || !path.startsWith('/')) {
-    throw new TypeError('Route paths must start with /');
-  }
-  const pathname = path.split(/[?#]/, 1)[0];
-  return pathname.length > 1 ? pathname.replace(/\/+$/, '') : pathname;
-}
-
-function escapeRegex(value) {
-  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-}
+import { DomainError } from '../domain/errors.js';
 
 export class Router {
   #routes = [];
 
   add(method, path, handler) {
-    if (typeof handler !== 'function') throw new TypeError('Route handler must be a function');
-    const normalizedPath = normalizePath(path);
-    const segments = normalizedPath === '/' ? [] : normalizedPath.slice(1).split('/');
-    const params = [];
-    const pattern = segments.map((segment) => {
-      if (segment.startsWith(':')) {
-        const name = segment.slice(1);
-        if (!/^[A-Za-z][A-Za-z0-9_]*$/.test(name)) {
-          throw new TypeError(`Invalid route parameter: ${segment}`);
-        }
-        params.push(name);
-        return '([^/]+)';
-      }
-      return escapeRegex(segment);
-    }).join('/');
+    if (typeof method !== 'string' || !method.trim() || typeof path !== 'string' || !path.startsWith('/')) {
+      throw new TypeError('A route requires an HTTP method and an absolute path');
+    }
+    if (typeof handler !== 'function') throw new TypeError('A route handler must be a function');
 
-    this.#routes.push({
-      method: String(method).toUpperCase(),
-      params,
-      pattern: new RegExp(normalizedPath === '/' ? '^/$' : `^/${pattern}/?$`),
-      handler,
-    });
+    const segments = path.split('/').slice(1);
+    this.#routes.push({ method: method.toUpperCase(), path, segments, handler });
     return this;
   }
 
+  get(path, handler) {
+    return this.add('GET', path, handler);
+  }
+
+  post(path, handler) {
+    return this.add('POST', path, handler);
+  }
+
   match(method, path) {
-    const normalizedPath = normalizePath(path);
-    const requestMethod = String(method).toUpperCase();
+    const requestedSegments = path.split('/').slice(1);
+
     for (const route of this.#routes) {
-      if (route.method !== requestMethod) continue;
-      const match = route.pattern.exec(normalizedPath);
-      if (!match) continue;
+      if (route.method !== method.toUpperCase() || route.segments.length !== requestedSegments.length) continue;
 
       const params = {};
-      try {
-        route.params.forEach((name, index) => {
-          params[name] = decodeURIComponent(match[index + 1]);
-        });
-      } catch {
-        return null;
+      let matches = true;
+      for (let index = 0; index < route.segments.length; index += 1) {
+        const expected = route.segments[index];
+        const actual = requestedSegments[index];
+        if (expected.startsWith(':')) {
+          if (!actual) {
+            matches = false;
+            break;
+          }
+          try {
+            params[expected.slice(1)] = decodeURIComponent(actual);
+          } catch {
+            throw new DomainError('INVALID_PATH', 'The request path is invalid');
+          }
+        } else if (expected !== actual) {
+          matches = false;
+          break;
+        }
       }
-      return { handler: route.handler, params };
+      if (matches) return { handler: route.handler, params };
     }
     return null;
   }
