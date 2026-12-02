@@ -1,36 +1,50 @@
-// First-in-first-out queue built as a singly linked list.
-// Every operation is O(1): we keep a pointer to both ends, so nothing is
-// ever shifted or scanned (unlike array.shift(), which is O(n)).
+// A first-in-first-out queue built from a linked list.
+// enqueue and dequeue are both O(1). With a plain array, shift() has to move
+// every remaining element, which is O(n).
+
+class Node {
+  constructor(value) {
+    this.value = value;
+    this.next = null;
+  }
+}
+
 export class Queue {
-  #head = null; // next to leave
-  #tail = null; // last to arrive
+  #head = null;
+  #tail = null;
   #size = 0;
 
+  get size() {
+    return this.#size;
+  }
+
   enqueue(value) {
-    const node = { value, next: null };
-    if (this.#tail === null) {
-      this.#head = node;
-    } else {
+    const node = new Node(value);
+    if (this.#tail) {
       this.#tail.next = node;
+    } else {
+      this.#head = node;
     }
     this.#tail = node;
-    this.#size++;
+    this.#size += 1;
   }
 
   dequeue() {
-    if (this.#head === null) return undefined;
+    if (!this.#head) return undefined;
     const { value } = this.#head;
     this.#head = this.#head.next;
-    if (this.#head === null) this.#tail = null;
-    this.#size--;
+    if (!this.#head) this.#tail = null;
+    this.#size -= 1;
     return value;
   }
 
   peek() {
-    return this.#head === null ? undefined : this.#head.value;
+    return this.#head?.value;
   }
 
-  get size() {
-    return this.#size;
+  toArray() {
+    const items = [];
+    for (let node = this.#head; node; node = node.next) items.push(node.value);
+    return items;
   }
 }

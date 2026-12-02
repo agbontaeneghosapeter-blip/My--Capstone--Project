@@ -1,11 +1,23 @@
 // Build 1: the domain core, running entirely in memory.
-// The API uses services and repositories while reusing these domain rules.
+// No server, no database. Just objects, Maps and rules.
+// The API (Build 4) uses src/services/ and src/repositories/ instead. This file
+// stays for `npm run demo` and shares its input rules via validation.js.
 
 import { newId, referenceCode } from './ids.js';
 import { Queue } from './waitlistQueue.js';
 import { DomainError } from './errors.js';
+import { summarizeEvent } from './eventSearch.js';
+import {
+  MAX_TICKETS_PER_BOOKING,
+  assertSeatsAvailable,
+  requireDate,
+  requireQuantity,
+  requireText,
+  requireWholeNumber,
+  seatsLeft,
+} from './validation.js';
 
-export const MAX_TICKETS_PER_BOOKING = 10;
+export { MAX_TICKETS_PER_BOOKING, seatsLeft };
 
 // Bookings in these states are holding seats. A cancelled one is not.
 const HOLDS_SEATS = new Set(['pending', 'paid']);
@@ -20,59 +32,26 @@ export function createStore() {
   };
 }
 
-function requireText(value, field) {
-  if (typeof value !== 'string' || value.trim() === '') {
-    throw new DomainError('VALIDATION', `${field} is required`);
-  }
-  return value.trim();
-}
-
-function requireWholeNumber(value, field, min) {
-  if (!Number.isInteger(value) || value < min) {
-    throw new DomainError('VALIDATION', `${field} must be a whole number of at least ${min}`);
-  }
-  return value;
-}
-
 function getTier(store, tierId) {
   const tier = store.tiers.get(tierId);
   if (!tier) throw new DomainError('NOT_FOUND', 'Ticket tier not found');
   return tier;
 }
 
-export function parseIsoDate(value, field) {
-  const match = typeof value === 'string'
-    ? /^(\d{4})-(\d{2})-(\d{2})(?:T(\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,3}))?)?(Z|[+-]\d{2}:\d{2}))?$/.exec(value)
-    : null;
-  if (!match) throw new DomainError('VALIDATION', `${field} must be a valid ISO date`);
-
-  const [, yearText, monthText, dayText, hour, minute, second, , offset] = match;
-  const year = Number(yearText);
-  const month = Number(monthText);
-  const day = Number(dayText);
-  const daysInMonth = [31, year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0) ? 29 : 28,
-    31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
-  const validDate = month >= 1 && month <= 12 && day >= 1 && day <= daysInMonth[month - 1];
-  const validTime = hour === undefined
-    || (Number(hour) <= 23 && Number(minute) <= 59 && Number(second ?? 0) <= 59);
-  const validOffset = !offset || offset === 'Z'
-    || (Number(offset.slice(1, 3)) <= 23 && Number(offset.slice(4, 6)) <= 59);
-  const date = new Date(value);
-  if (!validDate || !validTime || !validOffset || Number.isNaN(date.getTime())) {
-    throw new DomainError('VALIDATION', `${field} must be a valid ISO date`);
-  }
-  return date;
+function getEvent(store, eventId) {
+  const event = store.events.get(eventId);
+  if (!event) throw new DomainError('NOT_FOUND', 'Event not found');
+  return event;
 }
 
 export function createEvent(store, { title, city, venue = '', startsAt, organizerId }) {
-  const date = parseIsoDate(startsAt, 'startsAt');
   const event = {
     id: newId(),
     organizerId,
     title: requireText(title, 'Title'),
     city: requireText(city, 'City'),
     venue: String(venue).trim(),
-    startsAt: date.toISOString(),
+    startsAt: requireDate(startsAt, 'startsAt'),
     status: 'draft',
     tierIds: [],
   };
@@ -81,8 +60,7 @@ export function createEvent(store, { title, city, venue = '', startsAt, organize
 }
 
 export function addTier(store, eventId, { name, priceCents, capacity }) {
-  const event = store.events.get(eventId);
-  if (!event) throw new DomainError('NOT_FOUND', 'Event not found');
+  const event = getEvent(store, eventId);
 
   const tier = {
     id: newId(),
@@ -100,55 +78,25 @@ export function addTier(store, eventId, { name, priceCents, capacity }) {
 }
 
 export function publishEvent(store, eventId) {
-  const event = store.events.get(eventId);
-  if (!event) throw new DomainError('NOT_FOUND', 'Event not found');
+  const event = getEvent(store, eventId);
   if (event.tierIds.length === 0) {
-    throw new DomainError('INVALID_STATE', 'An event needs at least one ticket tier before it can be published');
+    throw new DomainError('INVALID_STATE', 'Add at least one ticket tier before publishing');
   }
   event.status = 'published';
   return event;
 }
 
-export function unpublishEvent(store, eventId) {
-  const event = store.events.get(eventId);
-  if (!event) throw new DomainError('NOT_FOUND', 'Event not found');
-  event.status = 'draft';
-  return event;
-}
-
+// What the public event list is built from. Drafts are hidden unless asked for.
 export function listEventSummaries(store, { publishedOnly = true } = {}) {
   return [...store.events.values()]
     .filter((event) => !publishedOnly || event.status === 'published')
-    .map((event) => ({
-      id: event.id,
-      organizerId: event.organizerId,
-      title: event.title,
-      city: event.city,
-      venue: event.venue,
-      startsAt: event.startsAt,
-      status: event.status,
-      tiers: event.tierIds.map((tierId) => {
-        const tier = store.tiers.get(tierId);
-        return { ...tier, seatsLeft: seatsLeft(tier) };
-      }),
-    }));
-}
-
-export function seatsLeft(tier) {
-  return tier.capacity - tier.sold;
+    .map((event) => summarizeEvent(event, event.tierIds.map((id) => store.tiers.get(id))));
 }
 
 export function bookTickets(store, tierId, userId, quantity) {
   const tier = getTier(store, tierId);
-  if (!Number.isInteger(quantity) || quantity < 1 || quantity > MAX_TICKETS_PER_BOOKING) {
-    throw new DomainError('VALIDATION', `quantity must be between 1 and ${MAX_TICKETS_PER_BOOKING}`);
-  }
-
-  const left = seatsLeft(tier);
-  if (left < quantity) {
-    const message = left === 0 ? `${tier.name} is sold out` : `Only ${left} ticket(s) left in ${tier.name}`;
-    throw new DomainError('SOLD_OUT', message, { seatsLeft: left });
-  }
+  requireQuantity(quantity);
+  assertSeatsAvailable(tier, quantity);
 
   tier.sold += quantity;
 
@@ -189,9 +137,7 @@ export function cancelBooking(store, reference) {
 
 export function joinWaitlist(store, tierId, userId, quantity) {
   const tier = getTier(store, tierId);
-  if (!Number.isInteger(quantity) || quantity < 1 || quantity > MAX_TICKETS_PER_BOOKING) {
-    throw new DomainError('VALIDATION', `quantity must be between 1 and ${MAX_TICKETS_PER_BOOKING}`);
-  }
+  requireQuantity(quantity);
   if (seatsLeft(tier) >= quantity) {
     throw new DomainError('NOT_SOLD_OUT', 'Seats are available, so book them instead');
   }

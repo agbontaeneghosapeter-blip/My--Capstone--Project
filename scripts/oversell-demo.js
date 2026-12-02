@@ -1,50 +1,95 @@
-import fs from 'node:fs';
-import path from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { createSQLiteRepository } from '../src/repositories/sqlite.js';
-import { createEventService } from '../src/services/eventService.js';
+// Run with: npm run oversell
+// Fifty people try to buy the last ticket at the same moment.
+//
+// It runs twice, each time on a fresh SQLite database:
+//   1. the Build 4 way: read the tier, check for room in JavaScript, then save
+//      `sold + 1`. Every request reads "1 seat left" before any of them saves.
+//   2. the Build 5 way: the booking service, which takes the seat with one
+//      atomic UPDATE and looks at how many rows changed.
+
+import { openDatabase } from '../src/db/connection.js';
+import { DomainError } from '../src/domain/errors.js';
+import { newId, referenceCode } from '../src/domain/ids.js';
+import { assertSeatsAvailable } from '../src/domain/validation.js';
+import { createMockPaymentGateway } from '../src/lib/mockPaymentGateway.js';
+import { createSqliteRepository } from '../src/repositories/sqlite.js';
 import { createBookingService } from '../src/services/bookingService.js';
-import { charge } from '../src/lib/mockPaymentGateway.js';
+import { createEventService } from '../src/services/eventService.js';
 
-const databasePath = fileURLToPath(new URL('../data/oversell.sqlite', import.meta.url));
-fs.mkdirSync(path.dirname(databasePath), { recursive: true });
-fs.rmSync(databasePath, { force: true });
+const ATTENDEES = 50;
+const CAPACITY = 10;
 
-const repository = createSQLiteRepository({ databasePath });
-const events = createEventService(repository);
-const bookings = createBookingService(repository, { charge });
-const organizerId = 'oversell-organizer';
+// An event whose only tier has exactly 1 seat left.
+async function lastSeatScenario() {
+  const db = openDatabase();
+  const repository = createSqliteRepository({ db });
+  const events = createEventService({ repository });
+  const bookings = createBookingService({ repository, paymentGateway: createMockPaymentGateway() });
 
-const event = await events.createEvent({
-  title: 'Last Ticket Demo',
-  city: 'Lagos',
-  venue: 'Demo Hall',
-  startsAt: '2027-06-10T18:00:00Z',
-}, organizerId);
-const tier = await events.addTier(event.id, {
-  name: 'Last Seat',
-  priceCents: 1000,
-  capacity: 1,
-}, organizerId);
-await events.publishEvent(event.id, organizerId);
+  const event = await events.createEvent('organizer', {
+    title: 'Afrobeats Night',
+    city: 'Lagos',
+    startsAt: '2026-12-19T20:00:00Z',
+  });
+  const tier = await events.addTier('organizer', event.id, { name: 'VIP', priceCents: 2500000, capacity: CAPACITY });
+  await events.publishEvent('organizer', event.id);
+  for (let seat = 1; seat < CAPACITY; seat += 1) {
+    await bookings.book(`early-bird-${seat}`, { tierId: tier.id, quantity: 1 });
+  }
+  return { db, repository, bookings, tier };
+}
 
-const results = await Promise.all(
-  Array.from({ length: 50 }, (_, index) => (
-    bookings.createBooking({ tierId: tier.id, quantity: 1 }, `attendee-${index + 1}`)
-      .then(() => ({ success: true }))
-      .catch((error) => ({ success: false, code: error.code }))
-  )),
-);
+// The Build 4 booking code, copied here so we can still see the bug.
+function build4Book(repository) {
+  return async (userId, { tierId, quantity }) => {
+    const tier = await repository.findTier(tierId);
+    const event = await repository.findEvent(tier.eventId);
+    assertSeatsAvailable(tier, quantity);
+    await repository.updateTier({ ...tier, sold: tier.sold + quantity }); // lost update
+    return repository.insertBooking({
+      id: newId(),
+      reference: referenceCode(),
+      userId,
+      eventId: event.id,
+      tierId,
+      quantity,
+      amountCents: tier.priceCents * quantity,
+      status: 'pending',
+      createdAt: new Date().toISOString(),
+    });
+  };
+}
 
-const storedTier = await repository.getTier(tier.id);
-const successes = results.filter((result) => result.success).length;
-const soldOut = results.filter((result) => result.code === 'SOLD_OUT').length;
+async function run(label, chooseBook) {
+  const scenario = await lastSeatScenario();
+  const { db, repository, tier } = scenario;
+  const book = chooseBook(scenario);
+  const before = await repository.findTier(tier.id);
 
-console.log(`Successful bookings: ${successes}`);
-console.log(`SOLD_OUT responses: ${soldOut}`);
-console.log(`Seats sold: ${storedTier.sold}`);
-console.log(`Tier capacity: ${storedTier.capacity}`);
-console.log('Before fix (reproduced): 50 successful, 0 SOLD_OUT, 1 seat sold');
-console.log(`After fix: ${successes} successful, ${soldOut} SOLD_OUT, ${storedTier.sold} seat sold`);
+  // Everyone presses Buy at the same moment.
+  const results = await Promise.allSettled(
+    Array.from({ length: ATTENDEES }, (_, i) => book(`attendee-${i + 1}`, { tierId: tier.id, quantity: 1 })),
+  );
 
-repository.close();
+  const succeeded = results.filter((result) => result.status === 'fulfilled').length;
+  const soldOut = results.filter(
+    (result) => result.status === 'rejected' && result.reason instanceof DomainError && result.reason.code === 'SOLD_OUT',
+  ).length;
+  const after = await repository.findTier(tier.id);
+  const { count } = db
+    .prepare("SELECT COUNT(*) AS count FROM bookings WHERE tier_id = ? AND status <> 'cancelled'")
+    .get(tier.id);
+
+  console.log(`\n${label}`);
+  console.log(`  seats left before:        ${before.capacity - before.sold}`);
+  console.log(`  bookings that succeeded:  ${succeeded}`);
+  console.log(`  refused with SOLD_OUT:    ${soldOut}`);
+  console.log(`  "sold" column afterwards: ${after.sold} of ${after.capacity}`);
+  console.log(`  bookings in the database: ${count} for ${after.capacity} seats`);
+  console.log(count > after.capacity ? '  OVERSOLD: more bookings than seats.' : '  OK: one person got the last seat.');
+  repository.close();
+}
+
+console.log(`${ATTENDEES} attendees try to book the last seat at the same moment.`);
+await run('Before: the Build 4 way (read, check in JavaScript, then write)', ({ repository }) => build4Book(repository));
+await run('After: the Build 5 way (one atomic UPDATE in the database)', ({ bookings }) => (userId, input) => bookings.book(userId, input));
